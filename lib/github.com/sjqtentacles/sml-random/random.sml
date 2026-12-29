@@ -23,7 +23,11 @@ struct
   infix 7 **
 
   fun fromSeed s = s
-  fun fromInt n = Word64.fromInt n
+  (* Word64.fromInt of a negative loses the top bit on Poly/ML 5.7.1, so only
+     non-negative values are converted: n = notb (~n - 1) in two's complement. *)
+  fun fromInt n =
+    if n >= 0 then Word64.fromInt n
+    else Word64.notb (Word64.fromInt (~(n + 1)))
 
   (* mix64 finalizer from SplitMix64. *)
   fun mix z0 =
@@ -62,8 +66,9 @@ struct
     else
       let
         val b = Word64.fromInt bound
-        (* rejection sampling to avoid modulo bias *)
-        val limit = 0wxFFFFFFFFFFFFFFFF - (0wxFFFFFFFFFFFFFFFF mod b)
+        (* rejection sampling to avoid modulo bias: drop the top 2^64 mod b
+           words, so the number of accepted words is a multiple of b *)
+        val limit = 0wxFFFFFFFFFFFFFFFF - ((0w0 - b) mod b)
         fun loop st =
           let val (w, st') = nextWord st
           in

@@ -16,8 +16,8 @@
                     chunked (decoded before the app sees it).
      4. Dispatch -- hand the assembled request to the pure app (Web.run); a
                     malformed message becomes a 400, a failing app a 500.
-     5. Write    -- check the head for injected line breaks, serialize with
-                    Http.serializeResponse and write it back.
+     5. Write    -- serialize with Http.serializeResponseChecked, which refuses
+                    a head with injected line breaks, and write it back.
      6. Repeat   -- loop for keep-alive (RFC 9112), or close.
 
    Quarantine: MLton-only, impure, NOT covered by the dual-compiler
@@ -86,17 +86,11 @@ struct
       go 0
     end
 
-  (* What may go on the wire in a message head: a field name is a token
-     (RFC 9110 5.6.2), and a value holds no CR, LF or NUL (RFC 9110 5.5).
-     Checked here, not in Http, whose serializer trusts its input. *)
-  fun isToken s =
-    s <> "" andalso
-    CharVector.all (fn c => Char.isAlphaNum c
-                            orelse Char.contains "!#$%&'*+-.^_`|~" c) s
-  fun isLineSafe s =
-    CharVector.all (fn c => c <> #"\r" andalso c <> #"\n" andalso c <> #"\000") s
+  (* A field name is a token (RFC 9110 5.6.2), and a value holds no CR, LF or
+     NUL (RFC 9110 5.5). *)
   fun validHeaders hs =
-    List.all (fn (k, v) => isToken k andalso isLineSafe v) (Headers.toList hs)
+    List.all (fn (k, v) => Headers.isValidName k andalso Headers.isValidValue v)
+             (Headers.toList hs)
 
   (* One or more digits and nothing else, bounded to 2^31 - 1 before each
      multiplication, so nothing raises Overflow. *)
@@ -152,7 +146,7 @@ struct
           | SOME (l, next) =>
               let val (name, rest) = Substring.position ":" (Substring.full l)
               in
-                if isToken (Substring.string name) andalso isLineSafe l
+                if Headers.isValidName (Substring.string name) andalso Headers.isValidValue l
                    andalso not (Substring.isEmpty rest)
                 then trailer next else bad ()
               end
@@ -314,19 +308,9 @@ struct
 
   (* The only way a response reaches a socket. *)
   fun render (res : Http.response) : string =
-    let
-      val { version, status, reason, headers, ... } = res
-      val validVersion =
-        String.size version = 8 andalso String.isPrefix "HTTP/" version
-        andalso Char.isDigit (String.sub (version, 5))
-        andalso String.sub (version, 6) = #"."
-        andalso Char.isDigit (String.sub (version, 7))
-    in
-      if validVersion andalso status >= 100 andalso status <= 999
-         andalso isLineSafe reason andalso validHeaders headers
-      then Http.serializeResponse res
-      else raise InvalidResponse
-    end
+    case Http.serializeResponseChecked res of
+        SOME wire => wire
+      | NONE => raise InvalidResponse
 
   (* ---- buffered bytes -> response bytes (no I/O) ---- *)
 

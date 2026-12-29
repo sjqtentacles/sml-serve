@@ -32,15 +32,24 @@ sig
   (* Parse a request "Cookie" header value into pairs. *)
   val parseCookie : string -> (string * string) list
 
-  (* Serialize a Set-Cookie value (without the "Set-Cookie:" prefix). *)
+  (* Raised by `build`; the message names the offending field. *)
+  exception Invalid of string
+
+  (* Serialize a Set-Cookie value (without the "Set-Cookie:" prefix). Raises
+     Invalid if the name is empty or contains `=`, or if any field contains `;`
+     or a control character, since those would add attributes or headers. Encode
+     arbitrary data (e.g. as Base64) before storing it. *)
   val build : set_cookie -> string
-  (* Parse a Set-Cookie value back into a record. NONE if there's no name=val.
-     A Max-Age is kept only when it parses within the signed 32-bit range;
-     otherwise `maxAge` is NONE (an oversized value never overflows the default
+  (* Parse a Set-Cookie value back into a record. NONE if the text before
+     the first `;` is not name=val with a non-empty name. A Max-Age that is not
+     an optional `-` followed by digits is ignored; one outside the signed
+     32-bit range gives `maxAge = NONE` (it never overflows the default
      `int`). *)
   val parseSetCookie : string -> set_cookie option
 
   (* Format an IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT") for `Expires`,
-     from a date and a (h, m, s) time of day. *)
+     from a date and a (h, m, s) time of day. Raises DateTime.Invalid on an
+     invalid date, a year outside 0-9999, or a time outside 00:00:00-23:59:59
+     (user agents reject a leap second in a cookie date, RFC 6265 5.1.1). *)
   val httpDate : DateTime.date -> int * int * int -> string
 end

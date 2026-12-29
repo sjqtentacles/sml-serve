@@ -10,9 +10,24 @@ struct
 
   type router = route list
 
+  exception Pattern of string
+
   fun upper s = String.map Char.toUpper s
 
-  fun route m p h = { method = upper m, pattern = p, handler = h }
+  (* split a path into non-empty segments; "/" -> [] *)
+  fun segments path =
+    List.filter (fn s => s <> "") (String.fields (fn c => c = #"/") path)
+
+  fun isWildcard p = String.isPrefix "*" p
+
+  (* a wildcard takes the rest of the path, so nothing can follow it *)
+  fun misplacedWildcard (p :: (ps as _ :: _)) =
+        isWildcard p orelse misplacedWildcard ps
+    | misplacedWildcard _ = false
+
+  fun route m p h =
+    if misplacedWildcard (segments p) then raise Pattern p
+    else { method = upper m, pattern = p, handler = h }
   fun get p h = route "GET" p h
   fun post p h = route "POST" p h
   fun put p h = route "PUT" p h
@@ -20,18 +35,15 @@ struct
 
   fun make routes = routes
 
-  (* split a path into non-empty segments; "/" -> [] *)
-  fun segments path =
-    List.filter (fn s => s <> "") (String.fields (fn c => c = #"/") path)
-
   fun matchPattern pattern path =
     let
       val pats = segments pattern
-      val segs = segments path
+      (* decode after splitting, so an escaped slash stays in its segment *)
+      val segs = List.map Percent.decode (segments path)
 
       fun go ([], []) acc = SOME (List.rev acc)
         | go (p :: ps, ss) acc =
-            if String.size p > 0 andalso String.sub (p, 0) = #"*"
+            if isWildcard p
             then
               (* wildcard: capture the rest of the path (with slashes) *)
               let
@@ -48,7 +60,7 @@ struct
                  | (s :: ss') =>
                      if String.size p > 0 andalso String.sub (p, 0) = #":"
                      then go (ps, ss') ((String.extract (p, 1, NONE), s) :: acc)
-                     else if p = s then go (ps, ss') acc
+                     else if Percent.decode p = s then go (ps, ss') acc
                      else NONE)
         | go ([], _ :: _) _ = NONE
     in
@@ -70,10 +82,21 @@ struct
       loop router
     end
 
+  (* An origin-form target ("/path?query") is a path, never a URI reference:
+     a generic URI parser would take the "x" of "//x/y" for an authority. *)
+  fun requestPath (req : Http.request) =
+    let val target = #target req
+    in
+      if String.isPrefix "/" target
+      then Substring.string
+             (Substring.takel (fn c => c <> #"?" andalso c <> #"#")
+                (Substring.full target))
+      else #path (Http.targetUri req)
+    end
+
   fun dispatch router onMiss (req : Http.request) =
     let
-      val uri = Http.targetUri req
-      val path = #path uri
+      val path = requestPath req
     in
       case match router { method = #method req, path = path } of
           SOME (h, ps) => h req ps

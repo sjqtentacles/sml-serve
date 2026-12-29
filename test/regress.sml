@@ -51,7 +51,14 @@ struct
                              , "] te=", shown "Transfer-Encoding"
                              , " len=", shown "Content-Length", ">" ])
     end
-  val app = Web.make { middleware = [], routes = [], notFound = handler }
+  (* `:to` arrives percent-decoded, so it can hold CR and LF. *)
+  val go : Router.handler =
+    fn _ => fn params =>
+      case params of
+          (_, to) :: _ => Http.redirect ("/u/" ^ to)
+        | [] => Http.text 500 "no parameter"
+  val app = Web.make { middleware = [], routes = [ Router.get "/go/:to" go ]
+                     , notFound = handler }
 
   (* ---- clients ---- *)
 
@@ -323,6 +330,30 @@ struct
             (let val r = readAll c
              in String.size r > 4000000 andalso String.isSuffix "xxx<EOF>" r end);
           Socket.close c
+        end)
+    ; withServer NONE (fn port =>
+        let
+          fun fetch target =
+            let
+              val c = connect port
+              val r = (Serve.sendAll c ("GET " ^ target ^ " HTTP/1.1\r\nConnection: close\r\n\r\n")
+                      ; readAll c)
+            in Socket.close c; r end
+          fun refused name target =
+            let val r = fetch target
+            in
+              Harness.check (name ^ " in a route parameter: 500, nothing injected")
+                (String.isPrefix "HTTP/1.1 500" r andalso not (has "Set-Cookie" r)
+                 andalso occurrences "HTTP/1.1 " r = 1 andalso String.isSuffix "<EOF>" r)
+            end
+        in
+          refused "CR LF" "/go/x%0d%0aSet-Cookie:%20a=b";
+          refused "a second response" "/go/x%0D%0A%0D%0AHTTP%2F1.1%20200%20OK%0D%0ASet-Cookie:%20a=b";
+          refused "LF" "/go/x%0aSet-Cookie:%20a=b";
+          refused "CR" "/go/x%0dSet-Cookie:%20a=b";
+          Harness.check "an ordinary route parameter is decoded into the header"
+            (has "\r\nLocation: /u/a b\r\n" (fetch "/go/a%20b"));
+          Harness.check "still serving after refused responses" (answered port)
         end)
     ; withServer NONE (fn port =>
         let

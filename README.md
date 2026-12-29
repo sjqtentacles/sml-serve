@@ -43,7 +43,7 @@ graph LR
     sock["Socket listener"] --> loop["sml-async event loop"]
     loop --> parse["read bytes -> Http.parseRequest"]
     parse --> web
-    web --> ser["Http.serializeResponse -> write bytes"]
+    web --> ser["Http.serializeResponseChecked -> write bytes"]
     ser --> sock
   end
 ```
@@ -66,13 +66,14 @@ socket and a pure `Web.app`:
 4. **Dispatch.** Parse the assembled request and run the pure router +
    middleware pipeline via `Web.run`; a malformed message becomes a `400`,
    and an app that raises a `500`.
-5. **Write a response.** `Http.serializeResponse` the result and write it back,
+5. **Write a response.** `Http.serializeResponseChecked` the result and write it back,
    honoring keep-alive vs. close per the request's `Connection` header and
    HTTP version. A `Content-Length` is added when the handler left the body
    unframed, and the chosen `Connection` disposition is advertised. `HEAD`,
    `1xx`, `204` and `304` responses are sent without a body. A response with a
    line break or NUL in its head (header injection) is never sent: the client
-   gets a `500`.
+   gets a `500`. That covers a handler that copies a route parameter, which the
+   router percent-decodes, into a header.
 6. **Repeat / close.** Loop for keep-alive, or close the socket.
 
 Everything inside step 4 is pure and already fully tested in the core repos;

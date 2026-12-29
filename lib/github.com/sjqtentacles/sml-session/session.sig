@@ -32,7 +32,8 @@ sig
   sig
     type store
     val empty   : store
-    (* Mint a fresh session id (hex token) and store the given session. *)
+    (* Mint a session id (hex token) that is not in the store yet and store the
+       given session under it. *)
     val create  : store -> Random.t -> session -> string * store * Random.t
     val load    : store -> string -> session option
     val save    : store -> string -> session -> store
@@ -43,7 +44,8 @@ sig
   sig
     (* key -> session -> signed cookie value (use as a Set-Cookie value). *)
     val encode : string -> session -> string
-    (* key -> cookie value -> SOME session if signature + JSON are valid. *)
+    (* key -> cookie value -> SOME session if signature + JSON are valid
+       and the value is spelled exactly as `encode` writes it. *)
     val decode : string -> string -> session option
   end
 end

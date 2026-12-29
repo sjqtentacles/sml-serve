@@ -2,13 +2,15 @@
 
    A small, deterministic, splittable pseudo-random generator based on
    SplitMix64 (Steele, Lea & Flood 2014). Suitable for non-cryptographic
-   needs across the web stack -- session IDs, CSRF nonces, jitter, sampling
-   -- where reproducibility from a seed matters and OS entropy is undesirable
-   in a pure core.
+   needs -- test fixtures, simulation, jitter, sampling -- where
+   reproducibility from a seed matters and OS entropy is undesirable in a pure
+   core.
 
-   NOT a cryptographically secure RNG. For unguessable secrets, seed it from
-   a real entropy source at the impure edge, or use HMAC-based tokens from
-   sml-crypto.
+   NOT a cryptographically secure RNG, however it is seeded. The state is one
+   64-bit word and the output function is invertible, so a single `nextWord`
+   output reveals every earlier and later value. Never use it for session IDs,
+   CSRF nonces, OAuth verifiers, keys or any other secret: take those bytes
+   directly from the operating system's entropy source.
 
    The state is immutable: each step returns a value and the next state, so
    generators can be freely copied, replayed, and `split` into independent
@@ -36,9 +38,9 @@ sig
   (* A pseudo-random string of n bytes (each 0..255). *)
   val bytes    : t -> int -> string * t
   (* A pseudo-random string of n characters drawn from the given alphabet
-     (alphabet must be non-empty). Handy for tokens. *)
+     (alphabet must be non-empty). For non-secret identifiers only. *)
   val token    : t -> string -> int -> string * t
-  (* A hex token of n hex characters. *)
+  (* A hex token of n hex characters. Not a secret: see above. *)
   val hexToken : t -> int -> string * t
 
   (* Split into two independent generators. *)

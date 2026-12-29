@@ -18,12 +18,14 @@
 
 structure Scheduler :> SCHEDULER =
 struct
-  type time = int
-  val zeroTime = 0
-  fun timeToInt t = t
-  fun timeFromInt n = n
-  fun timeLess (a, b) = a < b
-  fun timeAdd (t, d) = t + d
+  type time = IntInf.int
+  val zeroTime : time = 0
+  fun timeToLarge (t : time) = t
+  fun timeFromLarge (n : IntInf.int) : time = n
+  fun timeToInt (t : time) = IntInf.toInt t
+  fun timeFromInt n : time = IntInf.fromInt n
+  fun timeLess (a : time, b : time) = a < b
+  fun timeAdd (t : time, d) : time = t + IntInf.fromInt d
 
   (* A timer carries a unique id (for cancellation), its fire time, an
      insertion sequence number (for stable ordering), and the action.

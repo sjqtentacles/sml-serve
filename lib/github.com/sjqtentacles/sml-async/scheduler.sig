@@ -16,9 +16,13 @@ signature SCHEDULER =
 sig
   type t
 
-  (* A logical instant. Larger is later. *)
+  (* A logical instant. Larger is later. The clock is unbounded, whatever the
+     compiler's default int; timeToInt raises Overflow if the time does not
+     fit that int, timeToLarge never does. *)
   eqtype time
   val zeroTime : time
+  val timeToLarge : time -> IntInf.int
+  val timeFromLarge : IntInf.int -> time
   val timeToInt : time -> int
   val timeFromInt : int -> time
   val timeLess : time * time -> bool
