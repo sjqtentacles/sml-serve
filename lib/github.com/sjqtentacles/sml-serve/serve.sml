@@ -402,7 +402,9 @@ struct
   (* The host name could not be resolved. *)
   exception Resolve of string
 
-  fun resolveAddr (host : string, port : int) : INetSock.sock_addr =
+  (* "" is every interface, like "0.0.0.0". *)
+  fun resolveAddr ("", port : int) : INetSock.sock_addr = INetSock.any port
+    | resolveAddr (host : string, port) =
     case NetHostDB.fromString host of
         SOME ia => INetSock.toAddr (ia, port)
       | NONE =>
@@ -526,19 +528,32 @@ struct
       fun dropOldest [] = []
         | dropOldest (c :: cs : conn list) = (closeQuietly (#sock c); cs)
 
+      fun noDescriptor (OS.SysErr (_, err)) =
+            err = SOME Posix.Error.mfile orelse err = SOME Posix.Error.nfile
+        | noDescriptor _ = false
+
+      (* Is there a descriptor for one more connection? Asked before accepting,
+         because on macOS an accept that fails for want of one has already
+         thrown the new connection away. *)
+      fun canAccept () =
+        case Posix.FileSys.iodToFD (Socket.ioDesc listener) of
+            NONE => true
+          | SOME fd => (Posix.IO.close (Posix.IO.dup fd); true)
+                       handle e => not (noDescriptor e)
+
       (* Returns the connections, and whether to look for new ones at once. *)
       fun accept conns =
+        if canAccept () then acceptOne conns
+        else if List.null conns then (conns, false)
+        else acceptOne (dropOldest conns)
+      and acceptOne conns =
         (case Socket.acceptNB listener of
              NONE => (conns, true)
            | SOME (sock, _) =>
                ( setNonBlocking sock
                ; ((if List.length conns >= maxConns then dropOldest conns else conns)
                   @ [{ sock = sock, buf = "", out = NONE, closing = false }], true) ))
-        handle OS.SysErr (_, err) =>
-          if not (List.null conns)
-             andalso (err = SOME Posix.Error.mfile orelse err = SOME Posix.Error.nfile)
-          then (dropOldest conns, true)
-          else (conns, false)
+        handle OS.SysErr _ => (conns, false)
 
       (* After a failed accept, wait before trying again: the listener stays
          ready and the loop would spin. *)

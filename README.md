@@ -101,7 +101,7 @@ type sock = (INetSock.inet, Socket.active Socket.stream) Socket.sock
 
 (* Bind a passive listener; returns it with the port actually bound
    (pass port = 0 to ask the OS for an ephemeral port). Raises
-   Serve.Resolve if the host is unknown. *)
+   Serve.Resolve if the host is unknown; "" is every interface. *)
 val listenOn  : { host : string, port : int }
                 -> (INetSock.inet, Socket.passive Socket.stream) Socket.sock * int
 

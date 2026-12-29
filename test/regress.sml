@@ -236,6 +236,13 @@ struct
           let val (l, _) = Serve.listenOn { host = "no-such-host.invalid", port = 0 }
           in Socket.close l end)
     ; let
+        val (l, _) = Serve.listenOn { host = "", port = 0 }
+        val (addr, _) = INetSock.fromAddr (Socket.Ctl.getSockName l)
+      in
+        Harness.checkString "\"\" is every interface" ("0.0.0.0", NetHostDB.toString addr);
+        Socket.close l
+      end
+    ; let
         val (l, port) = Serve.listenOn { host = "localhost", port = 0 }
       in
         Harness.check "localhost resolves" (port > 0); Socket.close l
@@ -341,10 +348,22 @@ struct
           Harness.check "still serving after clients left early" (answered port)
         end)
     ; withServer (SOME (MLton.Rlimit.RLim.castFromSysWord 0w16)) (fn port =>
-        let val cs = List.tabulate (30, fn _ => connect port)
+        let
+          (* clients that are answered, then stay connected *)
+          fun stay _ =
+            let val c = connect port
+            in
+              Serve.sendAll c "GET /stay HTTP/1.1\r\n\r\n";
+              (c, readUntil (has "<GET /stay []") c)
+            end
+          val cs = List.tabulate (30, fn _ => connect port)
+          val stayed = List.tabulate (30, stay)
         in
+          Harness.check "out of file descriptors: every new client is answered"
+            (List.all (has "<GET /stay []" o #2) stayed);
           Harness.check "still serving when out of file descriptors" (answered port);
-          List.app Socket.close cs
+          List.app Socket.close cs;
+          List.app (Socket.close o #1) stayed
         end) )
 
   fun run () =
