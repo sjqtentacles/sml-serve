@@ -39,7 +39,14 @@ struct
   fun andThen a b = bind a (fn _ => b)
 
   fun mapError g (a : 'a async) : 'a async =
-    fn s => fn k => a s (fn r => k (R.mapError g r))
+    fn s => fn k =>
+      a s (fn r =>
+            case r of
+                R.Ok x => k (R.ok x)
+              | R.Error e =>
+                  (case R.capture (fn () => g e) of
+                       R.Ok e2 => k (R.error e2)
+                     | R.Error e2 => k (R.error e2)))
 
   fun recover (a : 'a async) (h : exn -> 'a async) : 'a async =
     fn s => fn k =>
@@ -51,11 +58,18 @@ struct
                        R.Error e2 => k (R.error e2)
                      | R.Ok next => next s k))
 
+  (* `after` never runs its action itself, so only its own refusal (a negative
+     delay) is captured here, not anything `k` raises. *)
   fun sleep n = fn s => fn k =>
-    (Scheduler.after s n (fn () => k (R.ok ())); ())
+    case R.capture (fn () => Scheduler.after s n (fn () => k (R.ok ()))) of
+        R.Ok _ => ()
+      | R.Error e => k (R.error e)
 
   fun fromFuture (fut : 'a F.future) : 'a async =
-    fn _ => fn k => F.onComplete fut k
+    fn s => fn k =>
+      case F.peek fut of
+          SOME r => Scheduler.soon s (fn () => k r)
+        | NONE => F.onComplete fut k
 
   (* Run an async into a fresh future on the given scheduler. *)
   fun start s (a : 'a async) : 'a F.future =
@@ -97,7 +111,10 @@ struct
     let
       val s = Scheduler.new ()
       val fut = start s a
-      val () = Scheduler.run s
+      fun drive () =
+        if F.isResolved fut orelse Scheduler.runSteps s 1 = 0 then ()
+        else drive ()
+      val () = drive ()
     in
       case F.peek fut of
           SOME r => r

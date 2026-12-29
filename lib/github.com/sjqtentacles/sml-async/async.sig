@@ -24,7 +24,7 @@ sig
   (* Lift a thunk; any exception it raises becomes a failure. *)
   val delay     : (unit -> 'a) -> 'a async
 
-  (* Suspend for `n` logical ticks, then continue. *)
+  (* Suspend for `n` logical ticks, then continue. A negative `n` fails. *)
   val sleep     : int -> unit async
 
   (* --- Sequencing --- *)
@@ -47,6 +47,8 @@ sig
 
   (* --- Future interop --- *)
 
+  (* Await a future. A pending one resumes on the future's own scheduler, which
+     must be the one being driven; a resolved one works on any scheduler. *)
   val fromFuture: 'a Future.future -> 'a async
   val toFuture  : Scheduler.t -> 'a async -> 'a Future.future
 
@@ -56,7 +58,8 @@ sig
      result. Does NOT drive the scheduler; call Scheduler.run yourself. *)
   val start     : Scheduler.t -> 'a async -> 'a Future.future
 
-  (* Convenience: start on a fresh scheduler, run it to completion, and
-     return the final result. Raises if the computation never resolves. *)
+  (* Convenience: start on a fresh scheduler, run it until its result
+     is known, and return that. Work still queued then (such as the losers of a
+     `race`) is left unrun. Raises if the computation never resolves. *)
   val runToCompletion : 'a async -> 'a AsyncResult.result
 end

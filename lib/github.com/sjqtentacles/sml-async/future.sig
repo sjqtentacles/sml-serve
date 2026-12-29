@@ -44,7 +44,9 @@ sig
 
   (* --- Transforming --- *)
 
-  (* map/bind only fire on success; an upstream Error propagates unchanged. *)
+  (* map/bind only fire on success; an upstream Error propagates unchanged.
+     If the function given to map, bind or mapError raises, the derived future
+     fails with that exception. *)
   val map       : ('a -> 'b) -> 'a future -> 'b future
   val bind      : 'a future -> ('a -> 'b future) -> 'b future
   val mapError  : (exn -> exn) -> 'a future -> 'a future
