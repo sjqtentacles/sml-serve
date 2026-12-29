@@ -64,7 +64,7 @@ struct
     let
       val (p, out) = promise (#sched f)
     in
-      onComplete f (fn r => complete p (R.map g r));
+      onComplete f (fn r => complete p (R.bind r (fn x => R.capture (fn () => g x))));
       out
     end
 
@@ -72,7 +72,14 @@ struct
     let
       val (p, out) = promise (#sched f)
     in
-      onComplete f (fn r => complete p (R.mapError g r));
+      onComplete f
+        (fn r =>
+          case r of
+              R.Ok x => complete p (R.ok x)
+            | R.Error e =>
+                (case R.capture (fn () => g e) of
+                     R.Ok e2 => complete p (R.error e2)
+                   | R.Error e2 => complete p (R.error e2)));
       out
     end
 
