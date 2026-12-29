@@ -9,6 +9,7 @@
    is intentionally no `tools/polybuild` here. *)
 
 $(SML_LIB)/basis/basis.mlb
+$(SML_LIB)/basis/mlton.mlb
 
 ../sml-web/sources.mlb
 ../sml-async/sources.mlb
