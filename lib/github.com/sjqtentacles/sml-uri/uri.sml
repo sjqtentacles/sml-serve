@@ -74,10 +74,23 @@ struct
         query = query, fragment = fragment }
     end
 
+  (* The prefix that keeps `path` from being read back as something else (RFC
+     3986 sections 3.3 and 4.2). Never needed for the output of `parse`. *)
+  fun pathGuard (scheme, authority, path) =
+    case authority of
+        SOME _ =>
+          if path = "" orelse String.isPrefix "/" path then "" else "/"
+      | NONE =>
+          if String.isPrefix "//" path then "/."
+          else if not (Option.isSome scheme)
+                  andalso Option.isSome (extractScheme path) then "./"
+          else ""
+
   fun toString ({ scheme, authority, path, query, fragment } : uri) =
     String.concat
       [ case scheme of SOME s => s ^ ":" | NONE => ""
       , case authority of SOME a => "//" ^ a | NONE => ""
+      , pathGuard (scheme, authority, path)
       , path
       , case query of SOME q => "?" ^ q | NONE => ""
       , case fragment of SOME f => "#" ^ f | NONE => "" ]
@@ -115,6 +128,29 @@ struct
     in
       loop path []
     end
+
+  (* The counterpart for a relative-path reference: ".." segments with nothing
+     to their left are kept, since they climb out of the base's directory. *)
+  fun removeRelativeDots "" = ""
+    | removeRelativeDots path =
+        let
+          (* ups: number of leading ".."; out: segments so far, reversed. A dot
+             segment at the very end names a directory, hence the final "". *)
+          fun go ([], ups, out) = (ups, List.rev out)
+            | go ("." :: rest, ups, out) = next (rest, ups, out)
+            | go (".." :: rest, ups, []) = next (rest, ups + 1, [])
+            | go (".." :: rest, ups, _ :: out) = next (rest, ups, out)
+            | go (seg :: rest, ups, out) = go (rest, ups, seg :: out)
+          and next ([], ups, out) = go ([], ups, "" :: out)
+            | next (rest, ups, out) = go (rest, ups, out)
+          val (ups, segs) = go (String.fields (fn c => c = #"/") path, 0, [])
+          val joined =
+            String.concatWith "/" (List.tabulate (ups, fn _ => "..") @ segs)
+        in
+          (* an empty first segment would make the path absolute, or empty *)
+          if joined = "" orelse String.isPrefix "/" joined
+          then "./" ^ joined else joined
+        end
 
   fun merge (base : uri) (refPath : string) =
     case #authority base of
@@ -159,6 +195,146 @@ struct
     end
 
   fun resolveStr base ref' = toString (resolve (parse base) (parse ref'))
+
+  fun toLower s = String.map Char.toLower s
+
+  (* Lower-case a percent-normalized host, leaving the hex digits of its
+     escapes in upper case (RFC 3986 6.2.2.1). *)
+  fun lowerHost s =
+    let
+      val n = String.size s
+      fun isHex i = i < n andalso Char.isHexDigit (String.sub (s, i))
+      fun go (i, acc) =
+        if i >= n then String.concat (List.rev acc)
+        else if String.sub (s, i) = #"%" andalso isHex (i + 1) andalso isHex (i + 2)
+        then go (i + 3, String.substring (s, i, 3) :: acc)
+        else go (i + 1, String.str (Char.toLower (String.sub (s, i))) :: acc)
+    in
+      go (0, [])
+    end
+
+  fun defaultPort scheme =
+    case scheme of
+        SOME "http"  => SOME "80"
+      | SOME "https" => SOME "443"
+      | SOME "ftp"   => SOME "21"
+      | SOME "ws"    => SOME "80"
+      | SOME "wss"   => SOME "443"
+      | _            => NONE
+
+  (* Split authority into host and optional port, respecting an IPv6 literal
+     in [brackets] (whose internal colons are not the port delimiter). *)
+  fun splitHostPort hp =
+    if String.isPrefix "[" hp then
+      let
+        val n = String.size hp
+        fun close i =
+          if i >= n then NONE
+          else if String.sub (hp, i) = #"]" then SOME i
+          else close (i + 1)
+      in
+        case close 0 of
+            SOME i =>
+              let
+                val host = String.substring (hp, 0, i + 1)
+                val rest = String.extract (hp, i + 1, NONE)
+              in
+                if String.isPrefix ":" rest
+                then (host, SOME (String.extract (rest, 1, NONE)))
+                else (host, NONE)
+              end
+          | NONE => (hp, NONE)
+      end
+    else
+      (case splitFirst ":" hp of
+           (whole, NONE) => (whole, NONE)
+         | (h, SOME p) => (h, SOME p))
+
+  fun normalizeAuthority scheme auth =
+    let
+      val (userinfo, hostport) =
+        case splitFirst "@" auth of
+            (whole, NONE) => (NONE, whole)
+          | (ui, SOME hp) => (SOME ui, hp)
+      val (host, port) = splitHostPort hostport
+      val host' = lowerHost (Percent.normalize host)
+      val port' =
+        case port of
+            NONE => NONE
+          | SOME "" => NONE
+          | SOME p => if SOME p = defaultPort scheme then NONE else SOME p
+      val hp' = host' ^ (case port' of SOME p => ":" ^ p | NONE => "")
+    in
+      (case userinfo of SOME ui => Percent.normalize ui ^ "@" | NONE => "") ^ hp'
+    end
+
+  fun normalize ({ scheme, authority, path, query, fragment } : uri) =
+    let
+      val scheme' = Option.map toLower scheme
+      val path' = Percent.normalize path
+      val isRelativePath =
+        not (Option.isSome scheme) andalso not (Option.isSome authority)
+        andalso not (String.isPrefix "/" path')
+    in
+      { scheme    = scheme'
+      , authority = Option.map (normalizeAuthority scheme') authority
+      , path      = if isRelativePath then removeRelativeDots path'
+                    else removeDotSegments path'
+      , query     = Option.map Percent.normalize query
+      , fragment  = Option.map Percent.normalize fragment }
+    end
+
+  fun relativize (base : uri) (target : uri) : uri =
+    if #scheme base <> #scheme target orelse #authority base <> #authority target
+    then target
+    else
+      let val bp = #path base and tp = #path target in
+        if String.isPrefix bp tp then
+          let
+            (* References resolve against base's directory: everything up to the
+               last "/" of its path. *)
+            val dir = rsplitSlash bp
+            val rest = String.extract (tp, String.size dir, NONE)
+            val (firstSeg, _) = splitFirst "/" rest
+            val path =
+              (* An empty path keeps base's path, but also base's query unless
+                 the reference has its own. *)
+              if tp = bp andalso (Option.isSome (#query target)
+                                  orelse not (Option.isSome (#query base)))
+              then ""
+              (* "./" stops `rest` from reading as an empty path, an absolute
+                 path or a scheme. *)
+              else if rest = "" orelse Char.contains firstSeg #":"
+                      orelse (dir <> "" andalso String.isPrefix "/" rest)
+              then "./" ^ rest
+              else rest
+            val r = { scheme = NONE, authority = NONE, path = path
+                    , query = #query target, fragment = #fragment target }
+            val resolved = resolve base r
+            val cleaned =
+              { scheme = #scheme target, authority = #authority target
+              , path = removeDotSegments tp
+              , query = #query target, fragment = #fragment target }
+          in
+            if resolved = target orelse resolved = cleaned then r else target
+          end
+        else target
+      end
+
+  fun withPath ({ scheme, authority, query, fragment, ... } : uri) p =
+    { scheme = scheme, authority = authority, path = p, query = query, fragment = fragment }
+
+  fun withQuery ({ scheme, authority, path, fragment, ... } : uri) q =
+    { scheme = scheme, authority = authority, path = path, query = SOME q, fragment = fragment }
+
+  fun withFragment ({ scheme, authority, path, query, ... } : uri) f =
+    { scheme = scheme, authority = authority, path = path, query = query, fragment = SOME f }
+
+  fun withoutQuery ({ scheme, authority, path, fragment, ... } : uri) =
+    { scheme = scheme, authority = authority, path = path, query = NONE, fragment = fragment }
+
+  fun withoutFragment ({ scheme, authority, path, query, ... } : uri) =
+    { scheme = scheme, authority = authority, path = path, query = query, fragment = NONE }
 
   fun queryParams (u : uri) =
     case #query u of NONE => [] | SOME q => Query.parse q

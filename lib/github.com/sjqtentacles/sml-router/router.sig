@@ -12,7 +12,14 @@
        including slashes, as a parameter ("/static/*path")
 
    Matching is exact otherwise; trailing slashes are normalized away (except
-   the root "/"). *)
+   the root "/").
+
+   Paths are given still percent-encoded. They are split on "/" first and each
+   segment is then decoded, so "/%7Eme" matches "/~me", captured parameters are
+   decoded text, and "%2F" stays inside its segment (a capture can therefore
+   contain "/"). Literal pattern segments are decoded the same way. ".."
+   segments are not resolved: check a capture before using it as a file name. It
+   can also contain CR, LF or NUL: encode it before putting it in a header. *)
 
 signature ROUTER =
 sig
@@ -21,6 +28,10 @@ sig
 
   type route
   type router
+
+  (* Raised, with the pattern, by `route` and the helpers below when a
+     "*wildcard" is not the last segment: such a route could never match. *)
+  exception Pattern of string
 
   (* Build a route for a method (uppercased) + pattern. *)
   val route : string -> string -> handler -> route
@@ -42,6 +53,7 @@ sig
   val dispatch : router -> (Http.request -> Http.response)
                  -> Http.request -> Http.response
 
-  (* Low-level: does a single pattern match a path? Returns captured params. *)
+  (* Low-level: does a single pattern match a path? Returns captured params,
+     decoded. `path` is percent-encoded, without a query. *)
   val matchPattern : string -> string -> params option
 end

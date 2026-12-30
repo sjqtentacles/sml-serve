@@ -10,6 +10,29 @@ struct
     Substring.string (Substring.dropr Char.isSpace
                         (Substring.dropl Char.isSpace (Substring.full s)))
 
+  (* Split on `sep`, except inside a quoted-string (RFC 9110 5.6.4), where a
+     backslash also escapes the next character. An unterminated quote runs to
+     the end of the input. *)
+  fun splitTop sep s =
+    let
+      val n = String.size s
+      fun piece (start, i) = String.substring (s, start, i - start)
+      fun loop (i, start, quoted, acc) =
+        if i >= n then List.rev (piece (start, n) :: acc)
+        else
+          let val c = String.sub (s, i)
+          in
+            if quoted andalso c = #"\\"
+            then loop (Int.min (i + 2, n), start, true, acc)
+            else if c = #"\"" then loop (i + 1, start, not quoted, acc)
+            else if c = sep andalso not quoted
+            then loop (i + 1, i + 1, false, piece (start, i) :: acc)
+            else loop (i + 1, start, quoted, acc)
+          end
+    in
+      loop (0, 0, false, [])
+    end
+
   (* parse a real in [0,1]; tolerate "1", "0.5", ".7" *)
   fun parseQ s =
     case Real.fromString s of
@@ -19,7 +42,7 @@ struct
   (* split "token;q=0.5;other=x" into (token, q) ignoring other params *)
   fun parseEntry raw =
     let
-      val parts = List.map trim (String.fields (fn c => c = #";") raw)
+      val parts = List.map trim (splitTop #";" raw)
     in
       case parts of
           [] => NONE
@@ -44,29 +67,35 @@ struct
   fun parse header =
     List.mapPartial parseEntry
       (List.filter (fn s => trim s <> "")
-        (String.fields (fn c => c = #",") header))
+        (splitTop #"," header))
 
-  (* find the highest q among entries that match `offer`; NONE if none match or
-     the best match has q=0. *)
-  fun scoreFor matches entries offer =
+  (* The q of the most specific entry that matches `offer`, or NONE if none
+     match. `specificity (accepted, offer)` is NONE when the entry does not
+     cover the offer, otherwise a rank (higher is more specific); entries of
+     equal rank give the highest q. *)
+  fun scoreFor specificity entries offer =
     let
-      fun loop ([], best) = best
+      val offer = lower offer
+      fun loop ([], best) = Option.map #2 best
         | loop ((e : entry) :: es, best) =
-            if matches (#value e, lower offer)
-            then loop (es, case best of
-                              NONE => SOME (#q e)
-                            | SOME b => SOME (Real.max (b, #q e)))
-            else loop (es, best)
+            loop (es,
+                  case (specificity (#value e, offer), best) of
+                      (NONE, _) => best
+                    | (SOME k, NONE) => SOME (k, #q e)
+                    | (SOME k, SOME (k', q')) =>
+                        if k > k' then SOME (k, #q e)
+                        else if k < k' then best
+                        else SOME (k, Real.max (q', #q e)))
     in
       loop (entries, NONE)
     end
 
-  fun best { matches } entries offers =
+  fun bestBy specificity entries offers =
     let
       (* keep server offer order; pick the offer with the highest score *)
       fun loop ([], bestOffer, _) = bestOffer
         | loop (off :: offs, bestOffer, bestScore) =
-            (case scoreFor matches entries off of
+            (case scoreFor specificity entries off of
                  NONE => loop (offs, bestOffer, bestScore)
                | SOME q =>
                    if q <= 0.0 then loop (offs, bestOffer, bestScore)
@@ -77,66 +106,71 @@ struct
       loop (offers, NONE, ~1.0)
     end
 
+  (* the caller's predicate carries no ranking, so every match ranks equally *)
+  fun best { matches } =
+    bestBy (fn p => if matches p then SOME 0 else NONE)
+
+  (* No header, or one with no list elements: no preference. *)
+  fun firstOffer [] = NONE
+    | firstOffer (o0 :: _) = SOME o0
+
   (* media-type matching: accepted "*/*" matches anything; "type/*" matches
      same type; otherwise exact essence match. *)
-  fun mediaMatches (accepted, offer) =
-    if accepted = "*/*" then true
-    else if accepted = offer then true
-    else
-      (case (CharVector.findi (fn (_, c) => c = #"/") accepted) of
-           NONE => false
-         | SOME (i, _) =>
-             let
-               val atype = String.substring (accepted, 0, i)
-               val asub = String.extract (accepted, i + 1, NONE)
-             in
-               if asub = "*"
-               then String.isPrefix (atype ^ "/") offer
-               else false
-             end)
+  fun mediaSpecificity (accepted, offer) =
+    if accepted = "*/*" then SOME 0
+    else if accepted = offer then SOME 2
+    else if String.isSuffix "/*" accepted
+            andalso String.isPrefix
+                      (String.substring (accepted, 0, String.size accepted - 1))
+                      offer
+    then SOME 1
+    else NONE
 
   fun acceptMedia { header, offers } =
-    if trim header = ""
-    then (case offers of [] => NONE | o0 :: _ => SOME o0)  (* no preference *)
-    else best { matches = mediaMatches } (parse header) offers
+    case parse header of
+        [] => firstOffer offers
+      | entries => bestBy mediaSpecificity entries offers
 
-  fun encodingMatches (accepted, offer) =
-    accepted = "*" orelse accepted = offer
+  (* "*" covers only the codings that are not listed explicitly *)
+  fun encodingSpecificity (accepted, offer) =
+    if accepted = offer then SOME 1
+    else if accepted = "*" then SOME 0
+    else NONE
 
+  (* A field value that lists no codings leaves only identity. *)
+  fun presentEncoding { header, offers } =
+    let
+      val entries = parse header
+    in
+      case bestBy encodingSpecificity entries offers of
+          SOME off => SOME off
+        | NONE =>
+            (* identity is acceptable unless an entry covers it; one that does
+               and was not chosen above has q=0 *)
+            (case scoreFor encodingSpecificity entries "identity" of
+                 SOME _ => NONE
+               | NONE => List.find (fn off => lower off = "identity") offers)
+    end
+
+  fun acceptEncodingOpt { header = NONE, offers } = firstOffer offers
+    | acceptEncodingOpt { header = SOME h, offers } =
+        presentEncoding { header = h, offers = offers }
+
+  (* a plain string cannot say "absent", so a blank one means that *)
   fun acceptEncoding { header, offers } =
-    if trim header = ""
-    then (case offers of [] => NONE | o0 :: _ => SOME o0)
-    else
-      let
-        val entries = parse header
-        val result = best { matches = encodingMatches } entries offers
-      in
-        case result of
-            SOME _ => result
-          | NONE =>
-              (* identity is acceptable unless explicitly q=0 *)
-              let
-                fun identityQ [] = NONE
-                  | identityQ ((e : entry) :: es) =
-                      if #value e = "identity" orelse #value e = "*"
-                      then SOME (#q e) else identityQ es
-                val identityDisabled =
-                  case identityQ entries of SOME q => q <= 0.0 | NONE => false
-              in
-                if identityDisabled then NONE
-                else if List.exists (fn o' => lower o' = "identity") offers
-                then SOME "identity"
-                else NONE
-              end
-      end
+    acceptEncodingOpt { header = if trim header = "" then NONE else SOME header
+                      , offers = offers }
 
-  (* language: accepted prefix matches offer ("en" matches "en-us"); "*" any *)
-  fun languageMatches (accepted, offer) =
-    accepted = "*" orelse accepted = offer
-    orelse String.isPrefix (accepted ^ "-") offer
+  (* language: accepted prefix matches offer ("en" matches "en-us"); the
+     longest matching range wins, and "*" ranks below every other range *)
+  fun languageSpecificity (accepted, offer) =
+    if accepted = "*" then SOME 0
+    else if accepted = offer orelse String.isPrefix (accepted ^ "-") offer
+    then SOME (String.size accepted)
+    else NONE
 
   fun acceptLanguage { header, offers } =
-    if trim header = ""
-    then (case offers of [] => NONE | o0 :: _ => SOME o0)
-    else best { matches = languageMatches } (parse header) offers
+    case parse header of
+        [] => firstOffer offers
+      | entries => bestBy languageSpecificity entries offers
 end

@@ -3,14 +3,19 @@
    Implementation of DATETIME via Howard Hinnant's days-from-civil algorithm.
 
    days_from_civil(y, m, d) returns the number of days since 1970-01-01. It is
-   exact for the proleptic Gregorian calendar over the full int range. The
-   inverse, civil_from_days, recovers (y, m, d). Day-of-week is derived from
-   the epoch day (1970-01-01 was a Thursday). *)
+   exact for the proleptic Gregorian calendar. Years are limited to
+   minYear..maxYear, which keeps every day count (and the difference of any two)
+   inside a 32-bit int, so MLton and Poly/ML agree on every input.
+   The inverse, civil_from_days, recovers (y, m, d). Day-of-week is derived
+   from the epoch day (1970-01-01 was a Thursday). *)
 
 structure DateTime :> DATETIME =
 struct
   type date = { year : int, month : int, day : int }
   exception Invalid of string
+
+  val minYear = ~999999
+  val maxYear = 999999
 
   fun isLeapYear y =
       (y mod 4 = 0 andalso y mod 100 <> 0) orelse (y mod 400 = 0)
@@ -23,7 +28,8 @@ struct
         | _ => raise Invalid ("month out of range: " ^ Int.toString m)
 
   fun isValid {year, month, day} =
-      month >= 1 andalso month <= 12
+      year >= minYear andalso year <= maxYear
+      andalso month >= 1 andalso month <= 12
       andalso day >= 1
       andalso day <= daysInMonth (year, month)
 
@@ -31,8 +37,9 @@ struct
   fun daysFromCivil (y, m, d) =
       let
         val y' = if m <= 2 then y - 1 else y
-        (* era: 400-year cycle *)
-        val era = (if y' >= 0 then y' else y' - 399) div 400
+        (* era: 400-year cycle; `div` floors, so negative years need no
+           adjustment (C's truncating `/` does) *)
+        val era = y' div 400
         val yoe = y' - era * 400                              (* [0, 399] *)
         val doy = (153 * (if m > 2 then m - 3 else m + 9) + 2) div 5 + d - 1  (* [0,365] *)
         val doe = yoe * 365 + yoe div 4 - yoe div 100 + doy   (* [0, 146096] *)
@@ -43,7 +50,7 @@ struct
   fun civilFromDays z0 =
       let
         val z = z0 + 719468
-        val era = (if z >= 0 then z else z - 146096) div 146097
+        val era = z div 146097
         val doe = z - era * 146097                            (* [0, 146096] *)
         val yoe = (doe - doe div 1460 + doe div 36524 - doe div 146096) div 365  (* [0,399] *)
         val y = yoe + era * 400
@@ -63,9 +70,20 @@ struct
       "invalid date: " ^ Int.toString year ^ "-"
       ^ Int.toString month ^ "-" ^ Int.toString day
 
-  fun fromEpochDay z = civilFromDays z
+  val minEpochDay = daysFromCivil (minYear, 1, 1)
+  val maxEpochDay = daysFromCivil (maxYear, 12, 31)
 
-  fun addDays date n = fromEpochDay (toEpochDay date + n)
+  (* Range-checked before narrowing, so no day count reaches the default `int`
+     arithmetic unless it is known to fit. *)
+  fun fromEpochDayL z =
+      if z >= LargeInt.fromInt minEpochDay andalso z <= LargeInt.fromInt maxEpochDay
+      then civilFromDays (LargeInt.toInt z)
+      else raise Invalid ("epoch day out of range: " ^ LargeInt.toString z)
+
+  fun fromEpochDay z = fromEpochDayL (LargeInt.fromInt z)
+
+  fun addDays date n =
+      fromEpochDayL (LargeInt.fromInt (toEpochDay date) + LargeInt.fromInt n)
 
   fun diffDays (a, b) = toEpochDay a - toEpochDay b
 
@@ -91,44 +109,42 @@ struct
   fun formatISO {year, month, day} =
       pad4 year ^ "-" ^ pad2 month ^ "-" ^ pad2 day
 
-  (* Parse a decimal string to a default-`int` value, returning NONE if it is
-     out of the fixed 32-bit range. `Int.fromString` RAISES Overflow past 2^31
-     on a 32-bit `int` (MLton) while accepting far larger values on a 63-bit
-     `int` (Poly/ML) -- both a crash and a cross-compiler divergence on
-     untrusted input. Going through IntInf and bounds-checking makes the parse
-     total and byte-identical across compilers. *)
-  fun intInBounds s =
-      (case IntInf.fromString s of
-           SOME n =>
-             if n >= ~2147483648 andalso n <= 2147483647
-             then SOME (IntInf.toInt n) else NONE
-         | NONE => NONE)
+  (* Parse exactly `count` digits starting at index i; return (value, nextIndex). *)
+  fun takeDigits (s, i, count) =
+      let
+        fun loop (j, acc, taken) =
+            if taken = count then SOME (acc, j)
+            else if j < String.size s andalso Char.isDigit (String.sub (s, j))
+            then loop (j + 1, acc * 10 + (Char.ord (String.sub (s, j)) - Char.ord #"0"), taken + 1)
+            else NONE
+      in
+        loop (i, 0, 0)
+      end
 
-  (* strict: optional leading '-', then 4+ year digits, '-', 2 month, '-', 2 day *)
+  (* strict: optional leading '-', then 4+ year digits, '-', 2 month, '-', 2 day.
+     Leading zeros of the year are skipped and at most 6 digits converted
+     (maxYear has 6), so no input can overflow a 32-bit `int`. *)
   fun parseISO s =
       let
-        val (neg, rest) =
-            if String.size s > 0 andalso String.sub (s, 0) = #"-"
-            then (true, String.extract (s, 1, NONE))
-            else (false, s)
-        fun allDigits str =
-            String.size str > 0 andalso CharVector.all Char.isDigit str
+        val n = String.size s
+        val neg = n > 0 andalso String.sub (s, 0) = #"-"
+        val start = if neg then 1 else 0
+        fun skip p i = if i < n andalso p (String.sub (s, i)) then skip p (i + 1) else i
+        val yearEnd = skip Char.isDigit start
+        val sigStart = Int.min (skip (fn c => c = #"0") start, yearEnd)
+        fun hyphenAt i = String.sub (s, i) = #"-"
       in
-        case String.tokens (fn c => c = #"-") rest of
-            [ys, ms, ds] =>
-              if allDigits ys andalso String.size ys >= 4
-                 andalso allDigits ms andalso String.size ms = 2
-                 andalso allDigits ds andalso String.size ds = 2
-              then
-                (* ys can be arbitrarily long, so bound it; ms/ds are exactly
-                   two digits and cannot overflow. *)
-                (case (intInBounds ys, Int.fromString ms, Int.fromString ds) of
-                     (SOME y, SOME m, SOME d) =>
-                       let val date = {year = if neg then ~y else y, month = m, day = d}
-                       in if isValid date then SOME date else NONE end
-                   | _ => NONE)
-              else NONE
-          | _ => NONE
+        if yearEnd - start < 4 orelse yearEnd - sigStart > 6
+           orelse n <> yearEnd + 6
+           orelse not (hyphenAt yearEnd andalso hyphenAt (yearEnd + 3))
+        then NONE
+        else
+          case (takeDigits (s, sigStart, yearEnd - sigStart),
+                takeDigits (s, yearEnd + 1, 2), takeDigits (s, yearEnd + 4, 2)) of
+              (SOME (y, _), SOME (m, _), SOME (d, _)) =>
+                let val date = {year = if neg then ~y else y, month = m, day = d}
+                in if isValid date then SOME date else NONE end
+            | _ => NONE
       end
 
   (* ===================================================================== *)
@@ -199,7 +215,7 @@ struct
         val day = s div secondsPerDayL
         val sod = s mod secondsPerDayL
       in
-        { date = fromEpochDay (LargeInt.toInt day),
+        { date = fromEpochDayL day,
           time = timeFromNanoOfDay (sod * billion) }
       end
 
@@ -277,18 +293,6 @@ struct
   fun formatDateTimeISO {date, time = {hour, minute, second, nano}} =
       formatISO date ^ "T" ^ pad2 hour ^ ":" ^ pad2 minute ^ ":" ^ pad2 second
       ^ formatFraction nano ^ "Z"
-
-  (* Parse exactly `count` digits starting at index i; return (value, nextIndex). *)
-  fun takeDigits (s, i, count) =
-      let
-        fun loop (j, acc, taken) =
-            if taken = count then SOME (acc, j)
-            else if j < String.size s andalso Char.isDigit (String.sub (s, j))
-            then loop (j + 1, acc * 10 + (Char.ord (String.sub (s, j)) - Char.ord #"0"), taken + 1)
-            else NONE
-      in
-        loop (i, 0, 0)
-      end
 
   fun fracToNanos digits =
       let
@@ -404,6 +408,9 @@ struct
                                                              second = #second t',
                                                              nano = nano } }
                                            end
+                                           (* the offset can push the instant
+                                              past minYear or maxYear *)
+                                           handle Invalid _ => NONE
                                          else NONE
                                        end
                                end

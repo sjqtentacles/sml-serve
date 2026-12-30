@@ -43,7 +43,7 @@ graph LR
     sock["Socket listener"] --> loop["sml-async event loop"]
     loop --> parse["read bytes -> Http.parseRequest"]
     parse --> web
-    web --> ser["Http.serializeResponse -> write bytes"]
+    web --> ser["Http.serializeResponseChecked -> write bytes"]
     ser --> sock
   end
 ```
@@ -59,14 +59,21 @@ socket and a pure `Web.app`:
    trampolined through `Scheduler.soon`, so it runs in constant stack space.
 3. **Read a request.** Read bytes until a complete HTTP/1.1 message is framed —
    headers terminated by `\r\n\r\n`, then the body sized by `Content-Length` or
-   `Transfer-Encoding: chunked` (chunked bodies are decoded purely by
-   `Http.decodeChunked`). Leftover bytes are kept for the next pipelined message.
+   `Transfer-Encoding: chunked` (chunked bodies are decoded, and the
+   app sees `Content-Length` instead). Invalid, ambiguous or truncated framing
+   gets a `400` (`501` for a coding other than chunked) and the connection is
+   closed. Leftover bytes are kept for the next pipelined message.
 4. **Dispatch.** Parse the assembled request and run the pure router +
-   middleware pipeline via `Web.run`; a malformed message becomes a `400`.
-5. **Write a response.** `Http.serializeResponse` the result and write it back,
+   middleware pipeline via `Web.run`; a malformed message becomes a `400`,
+   and an app that raises a `500`.
+5. **Write a response.** `Http.serializeResponseChecked` the result and write it back,
    honoring keep-alive vs. close per the request's `Connection` header and
    HTTP version. A `Content-Length` is added when the handler left the body
-   unframed, and the chosen `Connection` disposition is advertised.
+   unframed, and the chosen `Connection` disposition is advertised. `HEAD`,
+   `1xx`, `204` and `304` responses are sent without a body. A response with a
+   line break or NUL in its head (header injection) is never sent: the client
+   gets a `500`. That covers a handler that copies a route parameter, which the
+   router percent-decodes, into a header.
 6. **Repeat / close.** Loop for keep-alive, or close the socket.
 
 Everything inside step 4 is pure and already fully tested in the core repos;
@@ -78,9 +85,14 @@ single module, [`lib/github.com/sjqtentacles/sml-serve/serve.sml`](lib/github.co
 The adapter exposes a `Serve` structure. The headline entry point is:
 
 ```sml
-(* Bind a listener and serve a pure Web.app forever, accepting on the
-   sml-async scheduler and starting one async task per connection. *)
+(* Bind a listener and serve a pure Web.app forever, waiting on all open
+   connections at once. Ignores SIGPIPE unless the program handles it. *)
 val serve : { host : string, port : int } -> Web.app -> unit
+
+(* The same, reporting what the app raised (Serve.InvalidResponse if it
+   returned a head that cannot be sent). *)
+val serveWith : { host : string, port : int, onError : exn -> unit }
+                -> Web.app -> unit
 ```
 
 Plus the building blocks it is made of, reused by the demo and the tests:
@@ -89,12 +101,14 @@ Plus the building blocks it is made of, reused by the demo and the tests:
 type sock = (INetSock.inet, Socket.active Socket.stream) Socket.sock
 
 (* Bind a passive listener; returns it with the port actually bound
-   (pass port = 0 to ask the OS for an ephemeral port). *)
+   (pass port = 0 to ask the OS for an ephemeral port). Raises
+   Serve.Resolve if the host is unknown; "" is every interface. *)
 val listenOn  : { host : string, port : int }
                 -> (INetSock.inet, Socket.passive Socket.stream) Socket.sock * int
 
 (* Serve one accepted connection to completion: frame -> Web.run -> write,
-   looping while keep-alive holds, then close. *)
+   looping while keep-alive holds, then close. Blocks while the client is
+   silent. If the app raises, answers 500 and fails with that exception. *)
 val handleConn : Web.app -> sock -> unit Async.async
 
 val sendAll   : sock -> string -> unit
@@ -103,12 +117,11 @@ val recvAll   : sock -> string
 
 > On the `serve` signature: `sml-async` is a cooperative, single-threaded
 > scheduler with **no** OS-I/O integration (its clock is logical, not the wall
-> clock). So `serve` returns `unit` and blocks in `accept`; the README's
-> sketched `... -> unit async` shape would imply a runtime that interleaves
-> socket readiness, which this scheduler does not provide. We honor the async
-> structure (`handleConn` is a `unit Async.async`, started per connection via
-> `Async.start`, accept driven by `Scheduler`), while being honest that
-> connections are handled sequentially. See [Quarantine](#quarantine-mlton-only-impure).
+> clock). So `serve` returns `unit`, and instead of a future per connection it
+> keeps the open connections in a list and waits for them with `Socket.select`,
+> one scheduler step per wait. `handleConn` is a `unit Async.async` that serves
+> a single connection with blocking I/O.
+> See [Quarantine](#quarantine-mlton-only-impure).
 
 ## Demo
 
@@ -169,9 +182,10 @@ guarantee that the rest of the stack provides:
   pure `Harness` spec-vector checks used everywhere else. They require the local
   loopback network, but no external hosts. The separate `test/pure/` suite *is*
   a pure `Harness` spec-vector suite and does run on both compilers.
-- **Sequential, not concurrent.** Because `sml-async` is single-threaded with
-  no OS-I/O readiness, connections are accepted and handled one at a time. A
-  production adapter would need real non-blocking I/O / threads for that.
+- **One thread.** `serve` multiplexes up to 512 connections with non-blocking
+  I/O, so a silent or slow client does not hold up the others, but the app runs
+  one request at a time. At the limit, or out of file descriptors, the
+  connection that has been inactive longest is closed.
 
 Everything `sml-serve` *dispatches to* (`Web.run`, `Http.*`) stays pure and
 fully covered by the core repos' deterministic suites.
@@ -203,6 +217,7 @@ examples/
   main.sml  serve.mlb    runnable demo (loopback round-trip + real server)
 test/
   integration.sml        loopback integration suite (15 checks, MLton-only)
+  regress.sml            framing, failure and event-loop checks (MLton-only)
   json_boundary.sml      pure vendored-sml-json integer boundary suite (7 checks)
   harness.sml entry.sml main.sml sources.mlb
   pure/                  pure suite as a standalone dual-compiler binary
@@ -238,8 +253,8 @@ imagined `Scheduler.current`).
 - HTTP/2 and HTTP/3 (the core's framing is HTTP/1.1).
 - A real DEFLATE **encoder** for `Content-Encoding` (`sml-deflate` ships the
   decoder; encoding is documented as future work).
-- True concurrency (non-blocking I/O / threads), timeouts, connection limits,
-  backpressure, request-size caps (compose `Middleware.limitBody`), and
+- Running the app on several threads, timeouts, request-size caps (compose
+  `Middleware.limitBody`), and
   graceful shutdown.
 - UTF-8 / surrogate handling at the edges.
 

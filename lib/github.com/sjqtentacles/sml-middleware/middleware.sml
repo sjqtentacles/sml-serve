@@ -26,16 +26,52 @@ struct
       res
     end
 
-  fun addHeader name value inner req =
+  fun logToWith sink {ok, raised} inner req =
+    let
+      fun log line = sink := !sink @ [line]
+      val res = inner req handle e => (log (raised (req, e)); raise e)
+      val () = log (ok (req, res))
+    in
+      res
+    end
+
+  fun mapHeaders f inner req =
     let
       val res = inner req : response
     in
       { version = #version res, status = #status res, reason = #reason res
-      , headers = Headers.set (#headers res) name value
+      , headers = f (#headers res)
       , body = #body res }
     end
 
+  fun addHeader name value = mapHeaders (fn hs => Headers.set hs name value)
+  fun appendHeader name value = mapHeaders (fn hs => Headers.add hs name value)
+
   fun reqPath (req : request) = #path (Http.targetUri req)
+
+  (* Percent-decode a path once, except that an encoded slash stays "%2F": it is
+     data inside a segment, not a separator. *)
+  fun decodePath s =
+    let
+      fun protect (#"%" :: #"2" :: c :: rest) =
+            if c = #"F" orelse c = #"f"
+            then #"%" :: #"2" :: #"5" :: #"2" :: #"F" :: protect rest
+            else #"%" :: protect (#"2" :: c :: rest)
+        | protect (c :: rest) = c :: protect rest
+        | protect [] = []
+    in
+      Percent.decode (String.implode (protect (String.explode s)))
+    end
+
+  (* RFC 3986 5.2.4 remove_dot_segments, reached through Uri.resolve: with an
+     authority present the reference's path is normalised on its own. *)
+  fun removeDots path =
+    let
+      val u = { scheme = NONE, authority = SOME "", path = path
+              , query = NONE, fragment = NONE }
+    in
+      #path (Uri.resolve u u)
+    end
 
   fun static files inner (req : request) =
     let
@@ -45,10 +81,16 @@ struct
       then inner req
       else
         let
-          val path = reqPath req
+          val raw = reqPath req
+          val path = removeDots (decodePath raw)
+          (* a key written percent-encoded is compared with the path as sent *)
+          fun matches key =
+            key = path orelse key = raw orelse Glob.matchString key path
+            orelse (Char.contains key #"%"
+                    andalso Glob.matchString key (removeDots raw))
           fun find [] = NONE
             | find ((key, payload) :: rest) =
-                if key = path orelse Glob.matchString key path
+                if matches key
                 then SOME payload
                 else find rest
         in

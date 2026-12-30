@@ -67,11 +67,14 @@ struct
     fun destroy store sid =
       List.filter (fn (s, _) => s <> sid) store
 
+    (* Draw again while the id is taken (a caller may pass a generator that has
+       already minted one), so an existing session is never replaced. *)
     fun create store rng sess =
       let
         val (sid, rng') = Random.hexToken rng 32
       in
-        (sid, save store sid sess, rng')
+        if isSome (load store sid) then create store rng' sess
+        else (sid, save store sid sess, rng')
       end
   end
 
@@ -82,6 +85,9 @@ struct
     fun decode key token =
       case Token.verify key token of
           NONE => NONE
-        | SOME payload => fromJson payload
+        | SOME payload =>
+            (* Token.verify decodes Base64 leniently, so several spellings of one
+               cookie pass it; accept only the one `encode` writes. *)
+            if Token.sign key payload = token then fromJson payload else NONE
   end
 end
