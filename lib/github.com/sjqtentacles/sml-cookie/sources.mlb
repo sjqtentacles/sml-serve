@@ -1,6 +1,7 @@
 (* Source files for sml-cookie, in dependency order. Pulls in vendored
-   sml-http (cookies are an HTTP header concern), sml-crypto (signed cookies),
-   and sml-datetime (Expires formatting). *)
+   sml-crypto (signed cookies; it brings sml-codec with it) and sml-datetime
+   (Expires formatting and parsing). sml-http is vendored and named in
+   sml.pkg, but no source file here loads it. *)
 
 $(SML_LIB)/basis/basis.mlb
 

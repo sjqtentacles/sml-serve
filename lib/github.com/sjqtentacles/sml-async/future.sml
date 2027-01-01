@@ -193,4 +193,92 @@ struct
           List.app (fn f => onComplete f settle) fs;
           out
         end
+
+  (* ---- more combinators ---- *)
+
+  (* Read n filled slots back into a list, in index order. *)
+  fun slotsToList (slots : 'a option array) =
+    Array.foldr (fn (SOME v, acc) => v :: acc | (NONE, acc) => acc) [] slots
+
+  fun allOn sched ([] : 'a future list) : 'a list future = resolved sched []
+    | allOn sched fs =
+        let
+          val n = List.length fs
+          val (p, out) = promise sched
+          val slots : 'a option array = Array.array (n, NONE)
+          val remaining = ref n
+          val finished = ref false
+
+          fun fail e = if !finished then ()
+                       else (finished := true; complete p (R.error e))
+
+          fun fill i v =
+            ( Array.update (slots, i, SOME v)
+            ; remaining := !remaining - 1
+            ; if !remaining = 0 andalso not (!finished)
+              then (finished := true; complete p (R.ok (slotsToList slots)))
+              else () )
+
+          fun wireAll _ [] = ()
+            | wireAll i (f :: fs') =
+                ( onComplete f (fn R.Ok v => fill i v | R.Error e => fail e)
+                ; wireAll (i + 1) fs' )
+        in
+          wireAll 0 fs;
+          out
+        end
+
+  fun allSettledOn sched ([] : 'a future list) : 'a R.result list future =
+        resolved sched []
+    | allSettledOn sched fs =
+        let
+          val n = List.length fs
+          val (p, out) = promise sched
+          val slots : 'a R.result option array = Array.array (n, NONE)
+          val remaining = ref n
+
+          fun fill i r =
+            ( Array.update (slots, i, SOME r)
+            ; remaining := !remaining - 1
+            ; if !remaining = 0
+              then complete p (R.ok (slotsToList slots))
+              else () )
+
+          fun wireAll _ [] = ()
+            | wireAll i (f :: fs') =
+                (onComplete f (fn r => fill i r); wireAll (i + 1) fs')
+        in
+          wireAll 0 fs;
+          out
+        end
+
+  fun allSettled [] = raise Empty
+    | allSettled (fs as (first :: _)) = allSettledOn (#sched first) fs
+
+  fun any [] = raise Empty
+    | any (fs as (first :: _) : 'a future list) : 'a future =
+        let
+          val (p, out) = promise (#sched first)
+          val remaining = ref (List.length fs)
+          val finished = ref false
+          fun settle (r : 'a R.result) =
+            if !finished then ()
+            else
+              ( remaining := !remaining - 1
+              ; case r of
+                    R.Ok _ => (finished := true; complete p r)
+                  | R.Error _ =>
+                      if !remaining = 0
+                      then (finished := true; complete p r)
+                      else () )
+        in
+          List.app (fn f => onComplete f settle) fs;
+          out
+        end
+
+  fun map2 g (fa, fb) = map g (both (fa, fb))
+
+  fun tap g f = map (fn x => (g x; x)) f
+
+  fun void f = map (fn _ => ()) f
 end

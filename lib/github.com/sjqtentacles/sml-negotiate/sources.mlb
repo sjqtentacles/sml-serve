@@ -6,3 +6,5 @@ $(SML_LIB)/basis/basis.mlb
 
 negotiate.sig
 negotiate.sml
+negotiate-http.sig
+negotiate-http.sml

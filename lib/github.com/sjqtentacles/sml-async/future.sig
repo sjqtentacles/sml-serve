@@ -60,11 +60,41 @@ sig
   val both      : 'a future * 'b future -> ('a * 'b) future
 
   (* Wait for all; succeeds with all values in order, or fails with the
-     first error (by resolution order). Empty list succeeds with []. *)
+     first error (by resolution order). The result lives on the first
+     future's scheduler, so an empty list has none and raises Fail; use
+     allOn when the list may be empty. *)
   val all       : 'a future list -> 'a list future
 
   (* First future to resolve (success OR failure) wins. Requires a
      non-empty list; raises Empty otherwise. Needs a scheduler, taken from
      the first future. *)
   val race      : 'a future list -> 'a future
+
+  (* --- More combinators --- *)
+
+  (* Like `all`, but the result lives on the given scheduler, so the empty
+     list is allowed and resolves with []. *)
+  val allOn     : Scheduler.t -> 'a future list -> 'a list future
+
+  (* Wait for every future and collect each outcome, in input order. Never
+     fails. allSettled takes its scheduler from the first future and raises
+     Empty on the empty list; allSettledOn resolves with [] for it. *)
+  val allSettled   : 'a future list -> 'a AsyncResult.result list future
+  val allSettledOn : Scheduler.t -> 'a future list
+                     -> 'a AsyncResult.result list future
+
+  (* First future to succeed wins. If every one fails, fails with the error
+     of the one that resolved last. Raises Empty on the empty list. *)
+  val any       : 'a future list -> 'a future
+
+  (* Combine two successes with a function; fails as `both` does, or with
+     whatever the function raises. *)
+  val map2      : ('a * 'b -> 'c) -> 'a future * 'b future -> 'c future
+
+  (* Run a side effect on success and pass the value through. If the effect
+     raises, the derived future fails with that exception. *)
+  val tap       : ('a -> unit) -> 'a future -> 'a future
+
+  (* Keep the outcome, drop the value. *)
+  val void      : 'a future -> unit future
 end

@@ -1,0 +1,12 @@
+(* Optional: sml-session plus its HTTP edge, `structure SessionCookie`
+   (Set-Cookie and Cookie headers). Include this file instead of, or as well
+   as, sources.mlb. It needs sml-cookie and sml-datetime beside sml-session;
+   sources.mlb needs neither. *)
+
+$(SML_LIB)/basis/basis.mlb
+
+sources.mlb
+../sml-cookie/sources.mlb
+
+session-cookie.sig
+session-cookie.sml
